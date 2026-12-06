@@ -106,7 +106,13 @@ export function getSearchIndex(): KeywordIndex {
   if (!index) {
     if (process.env["AGENTMEMORY_KEYWORD_INDEX"] === "sqlite") {
       const dir = process.env["AGENTMEMORY_DATA_DIR"] || join(homedir(), ".agentmemory")
-      index = new SqliteSearchIndex(process.env["AGENTMEMORY_KEYWORD_INDEX_PATH"] || join(dir, "keyword-index.sqlite"))
+      const path = process.env["AGENTMEMORY_KEYWORD_INDEX_PATH"] || join(dir, "keyword-index.sqlite")
+      try {
+        index = new SqliteSearchIndex(path)
+      } catch (err) {
+        logger.warn("keyword index: SQLite unavailable, keeping it in memory", { path, error: err instanceof Error ? err.message : String(err) })
+        index = new SearchIndex()
+      }
     } else {
       index = new SearchIndex()
     }

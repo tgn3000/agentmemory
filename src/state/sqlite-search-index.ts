@@ -1,5 +1,6 @@
 import { createRequire } from "node:module";
-import { rmSync } from "node:fs";
+import { mkdirSync } from "node:fs";
+import { dirname } from "node:path";
 import type { DatabaseSync, StatementSync } from "node:sqlite";
 import type { CompressedObservation } from "../types.js";
 import { matchesSearchLayer, type SearchLayer, type SearchResultLayer } from "./search-layer.js";
@@ -16,11 +17,13 @@ export type KeywordIndex = Pick<
 
 const LAYERS: SearchResultLayer[] = ["observation", "memory", "lesson", "insight"];
 const TOP = String.fromCodePoint(0x10ffff); // above every code point: [term, term + TOP) is every longer term with that prefix
+const APPLICATION_ID = 0x616d6b77; // "amkw": a file without it is not ours to empty
 
 /**
  * SearchIndex's BM25, with the postings in SQLite instead of the JS heap. Same terms, same scores, same order for equal
  * scores (document numbers only grow, as Set insertion order did). Per document only its id, session, layer, length and
- * time stay in memory. The file is a cache: it is emptied when opened, since the engine rebuilds the index at every start.
+ * time stay in memory. The file is a cache, emptied when opened since the engine rebuilds the index at every start; a file
+ * that is not one of ours is refused, and the connection holds an exclusive lock so a second process cannot share it.
  */
 export class SqliteSearchIndex implements KeywordIndex {
   private db: DatabaseSync;
@@ -42,14 +45,26 @@ export class SqliteSearchIndex implements KeywordIndex {
   private readonly b = 0.75;
 
   constructor(path: string) {
-    if (path !== ":memory:") for (const suffix of ["", "-journal", "-wal", "-shm"]) rmSync(path + suffix, { force: true });
+    if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
     const { DatabaseSync: Database } = createRequire(import.meta.url)("node:sqlite") as typeof import("node:sqlite");
     this.db = new Database(path);
-    // A crash leaves a broken file, which the next start replaces; the journal stays so a failed write can roll back.
-    this.db.exec(`PRAGMA journal_mode=MEMORY; PRAGMA synchronous=OFF; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-65536;
-      CREATE TABLE terms (id INTEGER PRIMARY KEY, term TEXT UNIQUE NOT NULL, df INTEGER NOT NULL);
-      CREATE TABLE postings (term_id INTEGER NOT NULL, doc INTEGER NOT NULL, tf INTEGER NOT NULL, PRIMARY KEY (term_id, doc)) WITHOUT ROWID;
-      CREATE TABLE doc_terms (doc INTEGER PRIMARY KEY, term_ids BLOB NOT NULL);`);
+    try {
+      // Exclusive from the first write on, and that write happens here: a second process gets SQLITE_BUSY.
+      this.db.exec("PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE; COMMIT;");
+      const owner = Number((this.db.prepare("PRAGMA application_id").get() as { application_id: number }).application_id);
+      const tables = Number((this.db.prepare("SELECT count(*) AS n FROM sqlite_schema").get() as { n: number }).n);
+      if (owner !== APPLICATION_ID && tables > 0) throw new Error(`${path} is not an agentmemory keyword index; not touching it`);
+      // A crash leaves a stale file, which the next start empties; the journal stays so a failed write can roll back.
+      this.db.exec(`PRAGMA journal_mode=MEMORY; PRAGMA synchronous=OFF; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-65536;
+        PRAGMA application_id=${APPLICATION_ID};
+        DROP TABLE IF EXISTS terms; DROP TABLE IF EXISTS postings; DROP TABLE IF EXISTS doc_terms;
+        CREATE TABLE terms (id INTEGER PRIMARY KEY, term TEXT UNIQUE NOT NULL, df INTEGER NOT NULL);
+        CREATE TABLE postings (term_id INTEGER NOT NULL, doc INTEGER NOT NULL, tf INTEGER NOT NULL, PRIMARY KEY (term_id, doc)) WITHOUT ROWID;
+        CREATE TABLE doc_terms (doc INTEGER PRIMARY KEY, term_ids BLOB NOT NULL);`);
+    } catch (err) {
+      this.db.close();
+      throw err;
+    }
     const p = (sql: string) => this.db.prepare(sql);
     this.st = {
       term: p("SELECT id, df FROM terms WHERE term = ?"),
@@ -105,7 +120,7 @@ export class SqliteSearchIndex implements KeywordIndex {
 
   add(obs: CompressedObservation, layer: SearchResultLayer = "observation"): void {
     this.invalidateAbsentRevision(obs.id);
-    if (this.docOf.has(obs.id)) this.remove(obs.id);
+    const old = this.docOf.get(obs.id);
     const termFreq = new Map<string, number>();
     let termCount = 0;
     for (const term of extractTerms(obs)) {
@@ -115,6 +130,7 @@ export class SqliteSearchIndex implements KeywordIndex {
     const doc = this.nextDoc;
     const ids = new Int32Array(termFreq.size);
     this.transaction(() => {
+      if (old !== undefined) this.removeRows(old);
       let i = 0;
       for (const [term, tf] of termFreq) {
         const termId = Number((this.st.upsertTerm.get(term) as { id: number }).id);
@@ -123,6 +139,7 @@ export class SqliteSearchIndex implements KeywordIndex {
       }
       this.st.setDocTerms.run(doc, new Uint8Array(ids.buffer));
     });
+    if (old !== undefined) this.forget(obs.id, old);
     this.nextDoc++;
     this.grow(doc);
     this.docOf.set(obs.id, doc);
@@ -139,19 +156,23 @@ export class SqliteSearchIndex implements KeywordIndex {
     this.invalidateAbsentRevision(id);
     const doc = this.docOf.get(id);
     if (doc === undefined) return;
+    this.transaction(() => this.removeRows(doc));
+    this.forget(id, doc);
+  }
+
+  private removeRows(doc: number): void {
     const row = this.st.docTerms.get(doc) as { term_ids: Uint8Array } | undefined;
-    this.transaction(() => {
-      if (row) {
-        const bytes = row.term_ids;
-        const ids = new Int32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength / 4);
-        for (const termId of ids) {
-          this.st.unpost.run(termId, doc);
-          this.st.decTerm.run(termId);
-          this.st.dropTerm.run(termId);
-        }
+    if (row) {
+      for (const termId of new Int32Array(row.term_ids.slice().buffer)) { // a copy: the BLOB's view need not be 4-byte aligned
+        this.st.unpost.run(termId, doc);
+        this.st.decTerm.run(termId);
+        this.st.dropTerm.run(termId);
       }
-      this.st.delDocTerms.run(doc);
-    });
+    }
+    this.st.delDocTerms.run(doc);
+  }
+
+  private forget(id: string, doc: number): void {
     this.totalDocLength = Math.max(0, this.totalDocLength - this.length[doc]);
     this.docOf.delete(id);
     this.idOf[doc] = undefined;
@@ -322,6 +343,12 @@ export class SqliteSearchIndex implements KeywordIndex {
     this.sessions = [];
     this.sessionIndex.clear();
     this.totalDocLength = 0;
+    this.nextDoc = 1;
+    this.gen = new Uint32Array(1024);
+    this.length = new Int32Array(1024);
+    this.layer = new Uint8Array(1024);
+    this.session = new Int32Array(1024);
+    this.time = new Float64Array(1024);
   }
 
   close(): void {

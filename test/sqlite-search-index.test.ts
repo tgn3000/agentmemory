@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SearchIndex } from "../src/state/search-index.js";
@@ -127,21 +127,49 @@ describe("SqliteSearchIndex", () => {
     absent.release();
   });
 
-  it("starts from an empty file whatever was at the path", () => {
+  it("empties its own file when opened, refuses anything else and leaves it as it was", async () => {
     const dir = mkdtempSync(join(tmpdir(), "kw-"));
     try {
-      const path = join(dir, "keyword-index.sqlite");
-      writeFileSync(path, "not a database");
-      const b = new SqliteSearchIndex(path);
-      expect(b.size).toBe(0);
+      const own = join(dir, "nested/keyword-index.sqlite"); // the directory is made
+      const b = new SqliteSearchIndex(own);
       b.add(obs(rng(3), "obs_1"));
+      expect(() => new SqliteSearchIndex(own)).toThrow(); // locked while open
       b.close();
-      const again = new SqliteSearchIndex(path);
+      const again = new SqliteSearchIndex(own);
       expect(again.size).toBe(0);
       expect(again.search("redis")).toEqual([]);
       again.close();
+
+      const text = join(dir, "notes.txt");
+      writeFileSync(text, "not a database");
+      expect(() => new SqliteSearchIndex(text)).toThrow();
+      expect(readFileSync(text, "utf8")).toBe("not a database");
+
+      const foreign = join(dir, "other.sqlite");
+      const { DatabaseSync } = await import("node:sqlite");
+      const db = new DatabaseSync(foreign);
+      db.exec("CREATE TABLE keep (x); INSERT INTO keep VALUES (42);");
+      db.close();
+      expect(() => new SqliteSearchIndex(foreign)).toThrow(/not an agentmemory keyword index/);
+      const check = new DatabaseSync(foreign);
+      expect(check.prepare("SELECT x FROM keep").get()).toEqual({ x: 42 });
+      check.close();
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it("keeps the old document when its replacement fails to write", () => {
+    const b = new SqliteSearchIndex(":memory:");
+    const first = obs(rng(4), "obs_1");
+    b.add(first);
+    const before = b.search(first.title);
+    const st = (b as unknown as { st: Record<string, { run: (...a: unknown[]) => unknown }> }).st;
+    const post = st.post;
+    st.post = { run: () => { throw new Error("disk full"); } };
+    expect(() => b.add(obs(rng(5), "obs_1"))).toThrow("disk full");
+    st.post = post;
+    expect(b.has("obs_1")).toBe(true);
+    expect(b.search(first.title)).toEqual(before);
   });
 });
