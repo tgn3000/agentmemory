@@ -1,4 +1,4 @@
-import { SearchIndex } from "./search-index.js";
+import type { KeywordIndex } from "./sqlite-search-index.js";
 import type { SearchLayer } from "./search-layer.js";
 import { VectorIndex } from "./vector-index.js";
 import type {
@@ -45,7 +45,7 @@ export class HybridSearch {
   private lastGraphTimeoutWarningAt = -Infinity;
 
   constructor(
-    private bm25: SearchIndex,
+    private bm25: KeywordIndex,
     private vector: VectorIndex | null,
     private embeddingProvider: EmbeddingProvider | null,
     private kv: StateKV,

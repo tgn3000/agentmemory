@@ -1,4 +1,6 @@
 import type { IIIClient } from 'iii-sdk'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
 import type { GraphObservationAuthorization } from "./graph-retrieval.js";
 import type { HybridSearchRequest } from "../state/hybrid-search.js";
 import type { IndexPersistenceStatus } from "../state/index-persistence.js";
@@ -7,6 +9,7 @@ import { KV } from '../state/schema.js'
 import { StateKV, collectAll } from '../state/kv.js'
 import { getSearchResultLayer, isSearchLayer, matchesSearchLayer, type SearchLayer, type SearchResultLayer } from "../state/search-layer.js";
 import { SearchIndex, type SearchIndexRevision } from '../state/search-index.js'
+import { SqliteSearchIndex, type KeywordIndex } from '../state/sqlite-search-index.js'
 import { VectorIndex } from '../state/vector-index.js'
 import type { EmbeddingProvider } from '../types.js'
 import { memoryToObservation, observationEmbedText, supersededAt, supersededButLatest } from '../state/memory-utils.js'
@@ -23,7 +26,7 @@ import {
   isVectorBackfillAllEnabled,
 } from "../config.js";
 
-let index: SearchIndex | null = null
+let index: KeywordIndex | null = null
 let vectorIndex: VectorIndex | null = null
 let currentEmbeddingProvider: EmbeddingProvider | null = null
 
@@ -97,8 +100,23 @@ export function setPendingVectorBackfillCount(n: number): void {
   pendingVectorBackfill = Math.max(0, n)
 }
 
-export function getSearchIndex(): SearchIndex {
-  if (!index) index = new SearchIndex()
+// AGENTMEMORY_KEYWORD_INDEX=sqlite keeps the postings on disk instead of the JS heap (node 22.13+), in
+// AGENTMEMORY_KEYWORD_INDEX_PATH or the data directory. The file is rebuilt at every start like the in-memory index.
+export function getSearchIndex(): KeywordIndex {
+  if (!index) {
+    if (process.env["AGENTMEMORY_KEYWORD_INDEX"] === "sqlite") {
+      const dir = process.env["AGENTMEMORY_DATA_DIR"] || join(homedir(), ".agentmemory")
+      const path = process.env["AGENTMEMORY_KEYWORD_INDEX_PATH"] || join(dir, "keyword-index.sqlite")
+      try {
+        index = new SqliteSearchIndex(path)
+      } catch (err) {
+        logger.warn("keyword index: SQLite unavailable, keeping it in memory", { path, error: err instanceof Error ? err.message : String(err) })
+        index = new SearchIndex()
+      }
+    } else {
+      index = new SearchIndex()
+    }
+  }
   return index
 }
 
