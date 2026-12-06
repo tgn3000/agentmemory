@@ -1,5 +1,7 @@
 import { describe, it, expect, beforeEach } from "vitest";
+import { createRequire } from "node:module";
 import { SearchIndex } from "../src/state/search-index.js";
+import { SqliteSearchIndex } from "../src/state/sqlite-search-index.js";
 import { segmentCjk } from "../src/state/cjk-segmenter.js";
 import type { CompressedObservation } from "../src/types.js";
 
@@ -22,11 +24,23 @@ function makeObs(
   };
 }
 
-describe("SearchIndex", () => {
-  let index: SearchIndex;
+const hasSqlite = (() => {
+  try {
+    createRequire(import.meta.url)("node:sqlite");
+    return true;
+  } catch {
+    return false; // node before 22.13
+  }
+})();
+
+describe.each([
+  ["SearchIndex", () => new SearchIndex()],
+  ...(hasSqlite ? [["SqliteSearchIndex", () => new SqliteSearchIndex(":memory:")]] : []),
+] as Array<readonly [string, () => SearchIndex | SqliteSearchIndex]>)("%s", (name, make) => {
+  let index: SearchIndex | SqliteSearchIndex;
 
   beforeEach(() => {
-    index = new SearchIndex();
+    index = make();
   });
 
   it("counts memory and lesson documents apart from observations", () => {
@@ -108,7 +122,7 @@ describe("SearchIndex", () => {
     index.add(makeObs({ ...common, id: "exact", narrative: "redis redismonitor redislogger redisclient" }));
     const after = index.search("redis").find((hit) => hit.obsId === "exact")!.score;
     expect(after).toBeCloseTo(before);
-    expect(SearchIndex.deserialize(index.serialize()).search("redis")).toEqual(index.search("redis"));
+    if (index instanceof SearchIndex) expect(SearchIndex.deserialize(index.serialize()).search("redis")).toEqual(index.search("redis"));
   });
 
   it("clears the index", () => {
@@ -181,12 +195,12 @@ describe("SearchIndex", () => {
       expect(index.search("auth")[0].obsId).toBe("obs_a");
     });
 
-    it("survives serialize/deserialize after removes", () => {
+    it.skipIf(name !== "SearchIndex")("survives serialize/deserialize after removes", () => {
       index.add(makeObs({ id: "obs_a", title: "alpha doc" }));
       index.add(makeObs({ id: "obs_b", title: "beta doc" }));
       index.remove("obs_a");
 
-      const restored = SearchIndex.deserialize(index.serialize());
+      const restored = SearchIndex.deserialize((index as SearchIndex).serialize());
       expect(restored.size).toBe(1);
       expect(restored.search("alpha")).toEqual([]);
       expect(restored.search("beta")).toHaveLength(1);
