@@ -301,16 +301,16 @@ export class SqliteSearchIndex implements KeywordIndex {
       const hit = this.st.term.get(term) as { id: number; df: number } | undefined;
       if (hit) {
         const idf = Math.log((N - hit.df + 0.5) / (hit.df + 0.5) + 1);
-        for (const { doc, tf } of this.st.rows.all(hit.id) as Array<{ doc: number; tf: number }>) {
+        for (const { doc, tf } of this.st.rows.iterate(hit.id) as Iterable<{ doc: number; tf: number }>) {
           exact.add(doc);
           if (!inLayer(doc)) continue;
           scores.set(doc, (scores.get(doc) || 0) + idf * part(tf, doc) * weight);
         }
       }
       const prefixScores = new Map<number, number>();
-      for (const p of this.st.prefix.all(term, term + TOP) as Array<{ id: number; df: number }>) {
+      for (const p of this.st.prefix.iterate(term, term + TOP) as Iterable<{ id: number; df: number }>) { // streamed: a short prefix spans many terms
         const prefixIdf = Math.log((N - p.df + 0.5) / (p.df + 0.5) + 1) * 0.5;
-        for (const { doc, tf } of this.st.rows.all(p.id) as Array<{ doc: number; tf: number }>) {
+        for (const { doc, tf } of this.st.rows.iterate(p.id) as Iterable<{ doc: number; tf: number }>) {
           if (exact.has(doc)) continue;
           if (!inLayer(doc)) continue;
           const score = prefixIdf * part(tf, doc) * weight;
