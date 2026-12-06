@@ -1,0 +1,330 @@
+import { createRequire } from "node:module";
+import { rmSync } from "node:fs";
+import type { DatabaseSync, StatementSync } from "node:sqlite";
+import type { CompressedObservation } from "../types.js";
+import { matchesSearchLayer, type SearchLayer, type SearchResultLayer } from "./search-layer.js";
+import { getSynonyms } from "./synonyms.js";
+import { extractTerms, tokenize } from "./search-terms.js";
+import type { SearchIndex, SearchIndexRevision } from "./search-index.js";
+
+/** What the engine uses of a keyword index; SearchIndex and SqliteSearchIndex both provide it. */
+export type KeywordIndex = Pick<
+  SearchIndex,
+  | "add" | "remove" | "search" | "has" | "sessionOf" | "layerOf" | "watchRevision" | "invalidateRevision"
+  | "countMissingDocuments" | "observationCountsBySession" | "documentKindCounts" | "clear" | "size"
+>;
+
+const LAYERS: SearchResultLayer[] = ["observation", "memory", "lesson", "insight"];
+const TOP = String.fromCodePoint(0x10ffff); // above every code point: [term, term + TOP) is every longer term with that prefix
+
+/**
+ * SearchIndex's BM25, with the postings in SQLite instead of the JS heap. Same terms, same scores, same order for equal
+ * scores (document numbers only grow, as Set insertion order did). Per document only its id, session, layer, length and
+ * time stay in memory. The file is a cache: it is emptied when opened, since the engine rebuilds the index at every start.
+ */
+export class SqliteSearchIndex implements KeywordIndex {
+  private db: DatabaseSync;
+  private st: Record<"term" | "upsertTerm" | "post" | "unpost" | "dropTerm" | "decTerm" | "docTerms" | "setDocTerms" | "delDocTerms" | "rows" | "prefix", StatementSync>;
+  private docOf = new Map<string, number>();
+  private idOf: Array<string | undefined> = [];
+  private gen = new Uint32Array(1024);
+  private length = new Int32Array(1024);
+  private layer = new Uint8Array(1024);
+  private session = new Int32Array(1024);
+  private time = new Float64Array(1024);
+  private sessions: string[] = [];
+  private sessionIndex = new Map<string, number>();
+  private nextDoc = 1;
+  private totalDocLength = 0;
+  private revisionGeneration: object = {};
+  private absentRevisions = new Map<string, { token: object; readers: number }>();
+  private readonly k1 = 1.2;
+  private readonly b = 0.75;
+
+  constructor(path: string) {
+    if (path !== ":memory:") for (const suffix of ["", "-journal", "-wal", "-shm"]) rmSync(path + suffix, { force: true });
+    const { DatabaseSync: Database } = createRequire(import.meta.url)("node:sqlite") as typeof import("node:sqlite");
+    this.db = new Database(path);
+    // A crash leaves a broken file, which the next start replaces; the journal stays so a failed write can roll back.
+    this.db.exec(`PRAGMA journal_mode=MEMORY; PRAGMA synchronous=OFF; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-65536;
+      CREATE TABLE terms (id INTEGER PRIMARY KEY, term TEXT UNIQUE NOT NULL, df INTEGER NOT NULL);
+      CREATE TABLE postings (term_id INTEGER NOT NULL, doc INTEGER NOT NULL, tf INTEGER NOT NULL, PRIMARY KEY (term_id, doc)) WITHOUT ROWID;
+      CREATE TABLE doc_terms (doc INTEGER PRIMARY KEY, term_ids BLOB NOT NULL);`);
+    const p = (sql: string) => this.db.prepare(sql);
+    this.st = {
+      term: p("SELECT id, df FROM terms WHERE term = ?"),
+      upsertTerm: p("INSERT INTO terms (term, df) VALUES (?, 1) ON CONFLICT(term) DO UPDATE SET df = df + 1 RETURNING id"),
+      post: p("INSERT INTO postings (term_id, doc, tf) VALUES (?, ?, ?)"),
+      unpost: p("DELETE FROM postings WHERE term_id = ? AND doc = ?"),
+      decTerm: p("UPDATE terms SET df = df - 1 WHERE id = ?"),
+      dropTerm: p("DELETE FROM terms WHERE id = ? AND df <= 0"),
+      docTerms: p("SELECT term_ids FROM doc_terms WHERE doc = ?"),
+      setDocTerms: p("INSERT INTO doc_terms (doc, term_ids) VALUES (?, ?)"),
+      delDocTerms: p("DELETE FROM doc_terms WHERE doc = ?"),
+      rows: p("SELECT doc, tf FROM postings WHERE term_id = ?"),
+      prefix: p("SELECT id, df FROM terms WHERE term > ? AND term < ? ORDER BY term"),
+    };
+  }
+
+  private transaction(fn: () => void): void {
+    this.db.exec("BEGIN");
+    try {
+      fn();
+      this.db.exec("COMMIT");
+    } catch (err) {
+      this.db.exec("ROLLBACK");
+      throw err;
+    }
+  }
+
+  private grow(doc: number): void {
+    if (doc < this.length.length) return;
+    let size = this.length.length;
+    while (size <= doc) size *= 2;
+    const widen = <T extends Uint32Array | Int32Array | Uint8Array | Float64Array>(a: T, make: (n: number) => T): T => {
+      const next = make(size);
+      next.set(a);
+      return next;
+    };
+    this.gen = widen(this.gen, (n) => new Uint32Array(n));
+    this.length = widen(this.length, (n) => new Int32Array(n));
+    this.layer = widen(this.layer, (n) => new Uint8Array(n));
+    this.session = widen(this.session, (n) => new Int32Array(n));
+    this.time = widen(this.time, (n) => new Float64Array(n));
+  }
+
+  private sessionNumber(sessionId: string): number {
+    let n = this.sessionIndex.get(sessionId);
+    if (n === undefined) {
+      n = this.sessions.length;
+      this.sessions.push(sessionId);
+      this.sessionIndex.set(sessionId, n);
+    }
+    return n;
+  }
+
+  add(obs: CompressedObservation, layer: SearchResultLayer = "observation"): void {
+    this.invalidateAbsentRevision(obs.id);
+    if (this.docOf.has(obs.id)) this.remove(obs.id);
+    const termFreq = new Map<string, number>();
+    let termCount = 0;
+    for (const term of extractTerms(obs)) {
+      termFreq.set(term, (termFreq.get(term) || 0) + 1);
+      termCount++;
+    }
+    const doc = this.nextDoc;
+    const ids = new Int32Array(termFreq.size);
+    this.transaction(() => {
+      let i = 0;
+      for (const [term, tf] of termFreq) {
+        const termId = Number((this.st.upsertTerm.get(term) as { id: number }).id);
+        ids[i++] = termId;
+        this.st.post.run(termId, doc, tf);
+      }
+      this.st.setDocTerms.run(doc, new Uint8Array(ids.buffer));
+    });
+    this.nextDoc++;
+    this.grow(doc);
+    this.docOf.set(obs.id, doc);
+    this.idOf[doc] = obs.id;
+    this.gen[doc] = 0;
+    this.length[doc] = termCount;
+    this.layer[doc] = LAYERS.indexOf(layer);
+    this.session[doc] = this.sessionNumber(obs.sessionId);
+    this.time[doc] = Date.parse(obs.timestamp ?? "");
+    this.totalDocLength += termCount;
+  }
+
+  remove(id: string): void {
+    this.invalidateAbsentRevision(id);
+    const doc = this.docOf.get(id);
+    if (doc === undefined) return;
+    const row = this.st.docTerms.get(doc) as { term_ids: Uint8Array } | undefined;
+    this.transaction(() => {
+      if (row) {
+        const bytes = row.term_ids;
+        const ids = new Int32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength / 4);
+        for (const termId of ids) {
+          this.st.unpost.run(termId, doc);
+          this.st.decTerm.run(termId);
+          this.st.dropTerm.run(termId);
+        }
+      }
+      this.st.delDocTerms.run(doc);
+    });
+    this.totalDocLength = Math.max(0, this.totalDocLength - this.length[doc]);
+    this.docOf.delete(id);
+    this.idOf[doc] = undefined;
+  }
+
+  watchRevision(id: string): SearchIndexRevision {
+    const generation = this.revisionGeneration;
+    const doc = this.docOf.get(id);
+    if (doc !== undefined) {
+      const g = this.gen[doc];
+      return {
+        isCurrent: () => this.revisionGeneration === generation && this.docOf.get(id) === doc && this.gen[doc] === g,
+        release: () => {},
+      };
+    }
+    let slot = this.absentRevisions.get(id);
+    if (!slot) {
+      slot = { token: {}, readers: 0 };
+      this.absentRevisions.set(id, slot);
+    }
+    slot.readers++;
+    const token = slot.token;
+    let released = false;
+    return {
+      isCurrent: () => !released && this.revisionGeneration === generation &&
+        this.docOf.get(id) === undefined && slot.token === token,
+      release: () => {
+        if (released) return;
+        released = true;
+        slot.readers--;
+        if (slot.readers === 0 && this.absentRevisions.get(id) === slot) this.absentRevisions.delete(id);
+      },
+    };
+  }
+
+  private invalidateAbsentRevision(id: string): void {
+    const slot = this.absentRevisions.get(id);
+    if (slot) slot.token = {};
+  }
+
+  invalidateRevision(id: string): void {
+    this.invalidateAbsentRevision(id);
+    const doc = this.docOf.get(id);
+    if (doc !== undefined) this.gen[doc]++;
+  }
+
+  has(id: string): boolean {
+    return this.docOf.has(id);
+  }
+
+  sessionOf(id: string): string | undefined {
+    const doc = this.docOf.get(id);
+    return doc === undefined ? undefined : this.sessions[this.session[doc]];
+  }
+
+  layerOf(id: string): SearchResultLayer | undefined {
+    const doc = this.docOf.get(id);
+    return doc === undefined ? undefined : LAYERS[this.layer[doc]];
+  }
+
+  countMissingDocuments(hasDocument: (id: string) => boolean, since?: string | null, activeIds?: ReadonlySet<string>): number {
+    const cutoff = typeof since === "string" ? Date.parse(since) : Number.NaN;
+    let missing = 0;
+    for (const [id, doc] of this.docOf) {
+      const layer = LAYERS[this.layer[doc]];
+      if (layer !== "observation" && layer !== "memory") continue;
+      if (Number.isFinite(cutoff) && !(this.time[doc] > cutoff) && !activeIds?.has(id)) continue;
+      if (!hasDocument(id)) missing++;
+    }
+    return missing;
+  }
+
+  observationCountsBySession(): Map<string, number> {
+    const counts = new Map<string, number>();
+    for (const doc of this.docOf.values()) {
+      if (LAYERS[this.layer[doc]] !== "observation") continue;
+      const sessionId = this.sessions[this.session[doc]];
+      counts.set(sessionId, (counts.get(sessionId) ?? 0) + 1);
+    }
+    return counts;
+  }
+
+  documentKindCounts(): { memories: number; lessons: number } {
+    let memories = 0;
+    let lessons = 0;
+    for (const doc of this.docOf.values()) {
+      const layer = LAYERS[this.layer[doc]];
+      if (layer === "memory") memories++;
+      else if (layer === "lesson") lessons++;
+    }
+    return { memories, lessons };
+  }
+
+  search(
+    query: string,
+    limit = 20,
+    targetLayer: SearchLayer = "all",
+    accepts?: (obsId: string) => boolean,
+  ): Array<{ obsId: string; sessionId: string; score: number }> {
+    const rawTerms = tokenize(query.toLowerCase());
+    if (rawTerms.length === 0) return [];
+    const N = this.docOf.size;
+    if (N === 0) return [];
+    const avgDocLen = this.totalDocLength / N;
+    const queryTerms: Array<{ term: string; weight: number }> = [];
+    const seen = new Set<string>();
+    for (const term of rawTerms) {
+      if (!seen.has(term)) {
+        seen.add(term);
+        queryTerms.push({ term, weight: 1.0 });
+      }
+      for (const syn of getSynonyms(term)) {
+        if (!seen.has(syn)) {
+          seen.add(syn);
+          queryTerms.push({ term: syn, weight: 0.7 });
+        }
+      }
+    }
+    const inLayer = (doc: number) =>
+      matchesSearchLayer(this.idOf[doc]!, this.sessions[this.session[doc]], targetLayer, LAYERS[this.layer[doc]]);
+    const part = (tf: number, doc: number) =>
+      (tf * (this.k1 + 1)) / (tf + this.k1 * (1 - this.b + this.b * (this.length[doc] / avgDocLen)));
+    const scores = new Map<number, number>();
+    for (const { term, weight } of queryTerms) {
+      const exact = new Set<number>();
+      const hit = this.st.term.get(term) as { id: number; df: number } | undefined;
+      if (hit) {
+        const idf = Math.log((N - hit.df + 0.5) / (hit.df + 0.5) + 1);
+        for (const { doc, tf } of this.st.rows.all(hit.id) as Array<{ doc: number; tf: number }>) {
+          exact.add(doc);
+          if (!inLayer(doc)) continue;
+          scores.set(doc, (scores.get(doc) || 0) + idf * part(tf, doc) * weight);
+        }
+      }
+      const prefixScores = new Map<number, number>();
+      for (const p of this.st.prefix.all(term, term + TOP) as Array<{ id: number; df: number }>) {
+        const prefixIdf = Math.log((N - p.df + 0.5) / (p.df + 0.5) + 1) * 0.5;
+        for (const { doc, tf } of this.st.rows.all(p.id) as Array<{ doc: number; tf: number }>) {
+          if (exact.has(doc)) continue;
+          if (!inLayer(doc)) continue;
+          const score = prefixIdf * part(tf, doc) * weight;
+          prefixScores.set(doc, Math.max(prefixScores.get(doc) ?? 0, score));
+        }
+      }
+      for (const [doc, score] of prefixScores) scores.set(doc, (scores.get(doc) ?? 0) + score);
+    }
+    if (accepts) {
+      for (const doc of scores.keys()) {
+        if (!accepts(this.idOf[doc]!)) scores.delete(doc);
+      }
+    }
+    return Array.from(scores.entries())
+      .map(([doc, score]) => ({ obsId: this.idOf[doc]!, sessionId: this.sessions[this.session[doc]], score }))
+      .sort((a, b) => b.score - a.score)
+      .slice(0, limit);
+  }
+
+  get size(): number {
+    return this.docOf.size;
+  }
+
+  clear(): void {
+    this.revisionGeneration = {};
+    this.absentRevisions.clear();
+    this.db.exec("DELETE FROM postings; DELETE FROM terms; DELETE FROM doc_terms;");
+    this.docOf.clear();
+    this.idOf = [];
+    this.sessions = [];
+    this.sessionIndex.clear();
+    this.totalDocLength = 0;
+  }
+
+  close(): void {
+    this.db.close();
+  }
+}
