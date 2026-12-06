@@ -18,9 +18,9 @@ const USER_PROMPT_TERM_CAP = 2000;
 const ASSISTANT_RESPONSE_TERM_CAP = 1000;
 const TOOL_OUTPUT_TERM_CAP = 1000;
 const TOKEN_SEPARATORS = /[^\p{L}\p{N}\s/.\\_-]/gu;
-const FILE_TERM = /\.[a-zA-Z]\w*$/;
+export const FILE_TERM = /\.[a-zA-Z]\w*$/;
 
-function fileName(term: string): string {
+export function fileName(term: string): string {
   return term.slice(Math.max(term.lastIndexOf("/"), term.lastIndexOf("\\")) + 1);
 }
 
@@ -73,6 +73,17 @@ export function queryKeywords(query: string, minimumTokens = 4): string[] {
     if (/^[A-Z]{2,}$/.test(token)) return [token];
     return QUERY_STOP_WORDS.has(token.toLowerCase()) ? [] : [token];
   });
+}
+
+/** The keywords a search uses: without question fillers in a plain question. */
+export function searchKeywords(query: string): string[] {
+  const keywords = queryKeywords(query);
+  // Restrict this to plain questions so quoted literals, paths and code retain their original terms.
+  if (keywords.length >= 3 && /^[\p{L}\p{M}\p{N}\s,]+[?？]$/u.test(query)) {
+    const focused = keywords.filter((term) => /^[A-Z]{2,}$/.test(term) || !QUESTION_FILLERS.has(term.toLowerCase()));
+    if (focused.length >= 2) return focused;
+  }
+  return keywords;
 }
 
 export interface SearchIndexRevision {
@@ -329,12 +340,7 @@ export class SearchIndex {
     targetLayer: SearchLayer = "all",
     accepts?: (obsId: string) => boolean,
   ): Array<{ obsId: string; sessionId: string; score: number }> {
-    let keywords = queryKeywords(query);
-    // Restrict this to plain questions so quoted literals, paths and code retain their original terms.
-    if (keywords.length >= 3 && /^[\p{L}\p{M}\p{N}\s,]+[?？]$/u.test(query)) {
-      const focused = keywords.filter((term) => /^[A-Z]{2,}$/.test(term) || !QUESTION_FILLERS.has(term.toLowerCase()));
-      if (focused.length >= 2) keywords = focused;
-    }
+    const keywords = searchKeywords(query);
     const terms = this.tokenize(keywords.length ? keywords.join(" ") : query);
     const results = this.searchTerms(terms, limit, targetLayer, accepts);
     return keywords.length === 1 && results.length === 0 && limit > 0
@@ -528,7 +534,7 @@ export class SearchIndex {
     }
   }
 
-  private extractTerms(obs: CompressedObservation): string[] {
+  extractTerms(obs: CompressedObservation): string[] {
     const parts = [
       obs.title,
       obs.subtitle || "",
@@ -555,7 +561,7 @@ export class SearchIndex {
     return this.tokenize(parts.join(" "), false);
   }
 
-  private tokenize(text: string, query = true): string[] {
+  tokenize(text: string, query = true): string[] {
     if (this.legacyFileStems) text = text.replaceAll("-", " ");
     const out: string[] = [];
     for (const raw of splitTokens(text.toLowerCase(), query)) {

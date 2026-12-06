@@ -25,7 +25,6 @@ import { scrubRecord, stripPrivateData } from "./privacy.js";
 import { compressionRaw, needsCompression, observationRevision, pendingCompression, type StoredObservation } from "./compression-state.js";
 import { registerCompressionRecovery } from "./compression-recovery.js";
 import { getEnvVar } from "../config.js";
-import { HARD_BUDGET_CAP_MS } from "../providers/_fetch.js";
 
 export const COMPRESSION_TIMEOUT_MS = 60_000;
 const MAX_COMPRESSION_TIMEOUT_MS = 600_000;

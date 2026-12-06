@@ -1,5 +1,7 @@
 import { describe, it, expect, beforeEach, vi } from "vitest";
+import { createRequire } from "node:module";
 import { SearchIndex } from "../src/state/search-index.js";
+import { SqliteSearchIndex } from "../src/state/sqlite-search-index.js";
 import { segmentCjk } from "../src/state/cjk-segmenter.js";
 import type { CompressedObservation } from "../src/types.js";
 
@@ -22,11 +24,23 @@ function makeObs(
   };
 }
 
-describe("SearchIndex", () => {
-  let index: SearchIndex;
+const hasSqlite = (() => {
+  try {
+    createRequire(import.meta.url)("node:sqlite");
+    return true;
+  } catch {
+    return false; // node before 22.13
+  }
+})();
+
+describe.each([
+  ["SearchIndex", () => new SearchIndex()],
+  ...(hasSqlite ? [["SqliteSearchIndex", () => new SqliteSearchIndex(":memory:")]] : []),
+] as Array<readonly [string, () => SearchIndex | SqliteSearchIndex]>)("%s", (name, make) => {
+  let index: SearchIndex | SqliteSearchIndex;
 
   beforeEach(() => {
-    index = new SearchIndex();
+    index = make();
   });
 
   it("counts memory and lesson documents apart from observations", () => {
@@ -77,7 +91,7 @@ describe("SearchIndex", () => {
     expect(index.search("src/middleware/auth.ts")).toEqual([]);
   });
 
-  it("ranks an exact basename ahead of a shorter dotted completion without hiding it", () => {
+  it.skipIf(name !== "SearchIndex")("ranks an exact basename ahead of a shorter dotted completion without hiding it", () => {
     const common = { title: "", subtitle: "", concepts: [], facts: [], files: [] };
     index.add(makeObs({ ...common, id: "prefix", narrative: "auth.tsx" }), "memory", "ui");
     index.add(makeObs({
@@ -104,7 +118,7 @@ describe("SearchIndex", () => {
     expect(index.search("src/api.users").map(hit => hit.obsId)).toEqual(["other"]);
   });
 
-  it("keeps keywords inside hyphenated filenames without inventing shorter filenames", () => {
+  it.skipIf(name !== "SearchIndex")("keeps keywords inside hyphenated filenames without inventing shorter filenames", () => {
     index.add(makeObs({ files: ["docker-compose.yml", "src\\build-tools\\action-runner.ts"] }));
     for (const query of ["compose", "runner", "tools", "docker-compose.yml", "action-runner.ts"]) {
       expect(index.search(query), query).toHaveLength(1);
@@ -150,7 +164,7 @@ describe("SearchIndex", () => {
     expect(index.search("auth.ts", 1, "observation", accepts).map(hit => hit.obsId)).toEqual(["obs_full"]);
   });
 
-  it("keeps path lookups current on replacement, restoration, removal and clear", () => {
+  it.skipIf(name !== "SearchIndex")("keeps path lookups current on replacement, restoration, removal and clear", () => {
     index.add(makeObs());
     index.add(makeObs({ id: "obs_copy" }));
     index.add(makeObs({ files: ["src/next.ts"] }));
@@ -167,7 +181,7 @@ describe("SearchIndex", () => {
     expect(index.search("auth.ts")).toHaveLength(1);
   });
 
-  it("keeps v3 snapshots searchable with their original stemmed extensions", () => {
+  it.skipIf(name !== "SearchIndex")("keeps v3 snapshots searchable with their original stemmed extensions", () => {
     const terms = ["src/middleware/auth.t", "src\\jobs\\worker.t", "src/blob", "hash.t", "src/tool.ts.", "express.js."];
     const snapshot = SearchIndex.deserialize(JSON.stringify({
       v: 3,
@@ -184,7 +198,7 @@ describe("SearchIndex", () => {
     expect(index.search("worker.ts")).toEqual([]);
   });
 
-  it("finds a Windows path ending in a period in a v3 snapshot without matching other directories", () => {
+  it.skipIf(name !== "SearchIndex")("finds a Windows path ending in a period in a v3 snapshot without matching other directories", () => {
     const rows = [
       ["jobs", "src\\jobs\\worker.ts."],
       ["other", "src\\otherjobs\\worker.ts."],
@@ -242,7 +256,7 @@ describe("SearchIndex", () => {
     expect(exact!.score).toBeGreaterThanOrEqual(prefix!.score);
   });
 
-  it("keeps a rare completion below equally long literal hits in a skewed corpus", () => {
+  it.skipIf(name !== "SearchIndex")("keeps a rare completion below equally long literal hits in a skewed corpus", () => {
     for (let i = 0; i < 20; i++) {
       index.add(makeObs({ id: "exact" + i, narrative: "port" }));
     }
@@ -253,7 +267,7 @@ describe("SearchIndex", () => {
     expect(SearchIndex.deserialize(index.serialize()).search("port", 21)).toEqual(hits);
   });
 
-  it("does not enumerate the vocabulary again after a single edit", () => {
+  it.skipIf(name !== "SearchIndex")("does not enumerate the vocabulary again after a single edit", () => {
     index.add(makeObs({ title: "configparser" }));
     expect(index.search("configp")).toHaveLength(1);
     const keys = vi.spyOn(index["invertedIndex"], "keys");
@@ -267,7 +281,7 @@ describe("SearchIndex", () => {
     }
   });
 
-  it("keeps prefix ranking and scope identical to a rebuilt index across page splits and deletions", () => {
+  it.skipIf(name !== "SearchIndex")("keeps prefix ranking and scope identical to a rebuilt index across page splits and deletions", () => {
     const add = (i: number) => {
       const title = "zzprefix" + String((i * 509) % 1201).padStart(4, "0");
       index.add(makeObs({ id: "doc" + i, title }), "memory", i % 2 ? "ui" : "api");
@@ -334,7 +348,7 @@ describe("SearchIndex", () => {
     index.add(makeObs({ ...common, id: "exact", narrative: "redis redismonitor redislogger redisclient" }));
     const after = index.search("redis").find((hit) => hit.obsId === "exact")!.score;
     expect(after).toBeCloseTo(before);
-    expect(SearchIndex.deserialize(index.serialize()).search("redis")).toEqual(index.search("redis"));
+    if (index instanceof SearchIndex) expect(SearchIndex.deserialize(index.serialize()).search("redis")).toEqual(index.search("redis"));
   });
 
   it("clears the index", () => {
@@ -389,7 +403,7 @@ describe("SearchIndex", () => {
       expect(index.search("unique_")).toEqual([]);
     });
 
-    it("keeps scoring consistent after add/remove/add cycles", () => {
+    it.skipIf(name !== "SearchIndex")("keeps scoring consistent after add/remove/add cycles", () => {
       // totalDocLength bookkeeping desync would skew BM25 normalization
       // (docLen / avgDocLen). Round-trip add → remove → re-add and
       // confirm size + retrievability hold.
@@ -403,12 +417,12 @@ describe("SearchIndex", () => {
       expect(index.search("auth")[0].obsId).toBe("obs_a");
     });
 
-    it("survives serialize/deserialize after removes", () => {
+    it.skipIf(name !== "SearchIndex")("survives serialize/deserialize after removes", () => {
       index.add(makeObs({ id: "obs_a", title: "alpha doc" }));
       index.add(makeObs({ id: "obs_b", title: "beta doc" }));
       index.remove("obs_a");
 
-      const restored = SearchIndex.deserialize(index.serialize());
+      const restored = SearchIndex.deserialize((index as SearchIndex).serialize());
       expect(restored.size).toBe(1);
       expect(restored.search("alpha")).toEqual([]);
       expect(restored.search("beta")).toHaveLength(1);
