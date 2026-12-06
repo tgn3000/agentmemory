@@ -1,4 +1,5 @@
 import { describe, it, expect } from "vitest";
+import { createRequire } from "node:module";
 import { mkdtempSync, readFileSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -58,7 +59,16 @@ function same(a: SearchIndex, b: SqliteSearchIndex, queries: string[]) {
     .toBe(a.countMissingDocuments(hasVector, "2026-11-15T00:00:00Z", new Set(["obs_7"])));
 }
 
-describe("SqliteSearchIndex", () => {
+const hasSqlite = (() => {
+  try {
+    createRequire(import.meta.url)("node:sqlite");
+    return true;
+  } catch {
+    return false; // node before 22.13
+  }
+})();
+
+describe.skipIf(!hasSqlite)("SqliteSearchIndex", () => {
   const queries = ["redis", "red", "auth", "authentication token", "db error", "检索 内存", "堆", "メモリ", "검색", "src/state", "deploy fix", "zzz", "c"];
 
   it("scores and orders exactly like SearchIndex through adds, replacements and removes", () => {
@@ -84,6 +94,17 @@ describe("SqliteSearchIndex", () => {
       const id = `obs_${i}`;
       expect([b.has(id), b.sessionOf(id), b.layerOf(id)]).toEqual([a.has(id), a.sessionOf(id), a.layerOf(id)]);
     }
+  });
+
+  it("takes a document with no terms like SearchIndex does", () => {
+    const a = new SearchIndex();
+    const b = new SqliteSearchIndex(":memory:");
+    const empty = { id: "obs_e", sessionId: "ses_a", timestamp: "2026-11-02T00:00:00Z", type: "", title: "", narrative: "", facts: [], concepts: [], files: [], importance: 1 } as unknown as CompressedObservation;
+    a.add(empty);
+    b.add(empty);
+    expect([b.has("obs_e"), b.size, b.observationCountsBySession()]).toEqual([a.has("obs_e"), a.size, a.observationCountsBySession()]);
+    b.remove("obs_e");
+    expect(b.has("obs_e")).toBe(false);
   });
 
   it("is empty after clear and takes new documents again", () => {

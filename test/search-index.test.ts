@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeEach } from "vitest";
+import { createRequire } from "node:module";
 import { SearchIndex } from "../src/state/search-index.js";
 import { SqliteSearchIndex } from "../src/state/sqlite-search-index.js";
 import { segmentCjk } from "../src/state/cjk-segmenter.js";
@@ -23,10 +24,19 @@ function makeObs(
   };
 }
 
+const hasSqlite = (() => {
+  try {
+    createRequire(import.meta.url)("node:sqlite");
+    return true;
+  } catch {
+    return false; // node before 22.13
+  }
+})();
+
 describe.each([
   ["SearchIndex", () => new SearchIndex()],
-  ["SqliteSearchIndex", () => new SqliteSearchIndex(":memory:")],
-] as const)("%s", (name, make) => {
+  ...(hasSqlite ? [["SqliteSearchIndex", () => new SqliteSearchIndex(":memory:")]] : []),
+] as Array<readonly [string, () => SearchIndex | SqliteSearchIndex]>)("%s", (name, make) => {
   let index: SearchIndex | SqliteSearchIndex;
 
   beforeEach(() => {
