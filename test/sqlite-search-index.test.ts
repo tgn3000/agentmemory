@@ -180,6 +180,39 @@ describe.skipIf(!hasSqlite)("SqliteSearchIndex", () => {
     }
   });
 
+  it("starts its own file over when a crash left it corrupt, but not a locked or foreign one", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "kw-"));
+    try {
+      const own = join(dir, "keyword-index.sqlite");
+      const b = new SqliteSearchIndex(own);
+      for (let i = 0; i < 200; i++) b.add(obs(rng(i), `obs_${i}`));
+      expect(() => new SqliteSearchIndex(own)).toThrow(); // busy, and the file is ours: still not touched
+      expect(b.search("redis").length).toBeGreaterThan(0);
+      b.close();
+      const bytes = readFileSync(own);
+      bytes.fill(0xa5, 100); // keep the 100-byte header, wreck every page
+      writeFileSync(own, bytes);
+      const again = new SqliteSearchIndex(own);
+      expect(again.size).toBe(0);
+      again.add(obs(rng(9), "obs_x"));
+      expect(again.has("obs_x")).toBe(true);
+      again.close();
+
+      const foreign = join(dir, "other.sqlite");
+      const { DatabaseSync } = await import("node:sqlite");
+      const db = new DatabaseSync(foreign);
+      db.exec("CREATE TABLE keep (x); INSERT INTO keep VALUES (42);");
+      db.close();
+      const wrecked = readFileSync(foreign);
+      wrecked.fill(0xa5, 100);
+      writeFileSync(foreign, wrecked);
+      expect(() => new SqliteSearchIndex(foreign)).toThrow();
+      expect(readFileSync(foreign).equals(wrecked)).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("keeps the old document when its replacement fails to write", () => {
     const b = new SqliteSearchIndex(":memory:");
     const first = obs(rng(4), "obs_1");

@@ -1,5 +1,5 @@
 import { createRequire } from "node:module";
-import { mkdirSync } from "node:fs";
+import { closeSync, mkdirSync, openSync, readSync, rmSync } from "node:fs";
 import { dirname } from "node:path";
 import type { DatabaseSync, StatementSync } from "node:sqlite";
 import type { CompressedObservation } from "../types.js";
@@ -19,6 +19,27 @@ const LAYERS: SearchResultLayer[] = ["observation", "memory", "lesson", "insight
 const TOP = String.fromCodePoint(0x10ffff); // above every code point: [term, term + TOP) is every longer term with that prefix
 const APPLICATION_ID = 0x616d6b77; // "amkw": a file without it is not ours to empty
 
+/** SQLITE_CORRUPT or SQLITE_NOTADB; never a lock (BUSY), which means another process has the file open. */
+function corrupt(err: unknown): boolean {
+  const code = Number((err as { errcode?: number }).errcode) & 0xff;
+  return code === 11 || code === 26;
+}
+
+/** Ours by the raw header (magic, and application_id at byte 68), which a crash mid-write leaves readable. */
+function headerIsOurs(path: string): boolean {
+  const head = Buffer.alloc(72);
+  let fd: number | undefined;
+  try {
+    fd = openSync(path, "r");
+    if (readSync(fd, head, 0, 72, 0) < 72) return false;
+  } catch {
+    return false;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+  return head.toString("latin1", 0, 16) === "SQLite format 3\0" && head.readUInt32BE(68) === APPLICATION_ID;
+}
+
 /**
  * SearchIndex's BM25, with the postings in SQLite instead of the JS heap. Same terms, same scores, same order for equal
  * scores (document numbers only grow, as Set insertion order did). Per document only its id, session, layer, length and
@@ -26,8 +47,8 @@ const APPLICATION_ID = 0x616d6b77; // "amkw": a file without it is not ours to e
  * that is not one of ours is refused, and the connection holds an exclusive lock so a second process cannot share it.
  */
 export class SqliteSearchIndex implements KeywordIndex {
-  private db: DatabaseSync;
-  private st: Record<"term" | "upsertTerm" | "post" | "unpost" | "dropTerm" | "decTerm" | "docTerms" | "setDocTerms" | "delDocTerms" | "rows" | "prefix", StatementSync>;
+  private db!: DatabaseSync;
+  private st!: Record<"term" | "upsertTerm" | "post" | "unpost" | "dropTerm" | "decTerm" | "docTerms" | "setDocTerms" | "delDocTerms" | "rows" | "prefix", StatementSync>;
   private docOf = new Map<string, number>();
   private idOf: Array<string | undefined> = [];
   private gen = new Uint32Array(1024);
@@ -44,16 +65,24 @@ export class SqliteSearchIndex implements KeywordIndex {
   private readonly k1 = 1.2;
   private readonly b = 0.75;
 
-  constructor(path: string) {
+  constructor(path: string, retried = false) {
     if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
     const { DatabaseSync: Database } = createRequire(import.meta.url)("node:sqlite") as typeof import("node:sqlite");
-    this.db = new Database(path);
+    let owned = false;
+    try {
+      this.db = new Database(path);
+    } catch (err) {
+      if (retried || path === ":memory:" || !corrupt(err) || !headerIsOurs(path)) throw err;
+      for (const suffix of ["", "-journal"]) rmSync(path + suffix, { force: true });
+      return new SqliteSearchIndex(path, true);
+    }
     try {
       // Exclusive from the first write on, and that write happens here: a second process gets SQLITE_BUSY.
       this.db.exec("PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE; COMMIT;");
       const owner = Number((this.db.prepare("PRAGMA application_id").get() as { application_id: number }).application_id);
       const tables = Number((this.db.prepare("SELECT count(*) AS n FROM sqlite_schema").get() as { n: number }).n);
-      if (owner !== APPLICATION_ID && tables > 0) throw new Error(`${path} is not an agentmemory keyword index; not touching it`);
+      owned = owner === APPLICATION_ID;
+      if (!owned && tables > 0) throw new Error(`${path} is not an agentmemory keyword index; not touching it`);
       // A crash leaves a stale file, which the next start empties; the journal stays so a failed write can roll back.
       this.db.exec(`PRAGMA journal_mode=MEMORY; PRAGMA synchronous=OFF; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-65536;
         PRAGMA application_id=${APPLICATION_ID};
@@ -63,7 +92,10 @@ export class SqliteSearchIndex implements KeywordIndex {
         CREATE TABLE doc_terms (doc INTEGER PRIMARY KEY, term_ids BLOB NOT NULL);`);
     } catch (err) {
       this.db.close();
-      throw err;
+      // A crash mid-write can leave our own file unreadable: start it over once. Anything else stays as it was.
+      if (retried || path === ":memory:" || !corrupt(err) || !(owned || headerIsOurs(path))) throw err;
+      for (const suffix of ["", "-journal"]) rmSync(path + suffix, { force: true });
+      return new SqliteSearchIndex(path, true);
     }
     const p = (sql: string) => this.db.prepare(sql);
     this.st = {
