@@ -55,6 +55,8 @@ import {
   rebuildKeywordIndex,
   stopKeywordRebuildRetry,
   markKeywordRebuildPending,
+  keywordIndexSearchable,
+  KEYWORD_INDEX_REBUILDING_MESSAGE,
   getSearchIndex,
   setVectorIndex,
   setEmbeddingProvider,
@@ -461,8 +463,10 @@ async function main() {
     graphWeight,
   );
 
-  const hybridRanker = (query: string, limit: number, targetLayer?: SearchLayer, authorizeGraph?: Parameters<HybridSearch["search"]>[3], request?: Parameters<HybridSearch["search"]>[4]) =>
-    hybridSearch.search(query, limit, targetLayer, authorizeGraph, request);
+  const hybridRanker = (query: string, limit: number, targetLayer?: SearchLayer, authorizeGraph?: Parameters<HybridSearch["search"]>[3], request?: Parameters<HybridSearch["search"]>[4]) => {
+    if (!keywordIndexSearchable()) throw new Error(`search: ${KEYWORD_INDEX_REBUILDING_MESSAGE}`);
+    return hybridSearch.search(query, limit, targetLayer, authorizeGraph, request);
+  };
   registerSmartSearchFunction(sdk, kv, hybridRanker);
   setHybridRanker(hybridRanker);
   registerRecentSearchesSweepFunction(sdk, kv);

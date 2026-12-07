@@ -79,6 +79,16 @@ export function isKeywordRebuildInProgress(): boolean {
   return keywordRebuildPending || keywordRebuildsRunning > 0
 }
 
+export const KEYWORD_INDEX_REBUILDING_MESSAGE = "the keyword index is being rebuilt, so results would be incomplete; try again in a few minutes"
+
+/**
+ * False while the keyword index is being (re)built: it holds only the documents loaded so far, so a search would silently
+ * return the wrong ones. AGENTMEMORY_SEARCH_DURING_REBUILD=allow answers from the partial index, as before.
+ */
+export function keywordIndexSearchable(): boolean {
+  return process.env["AGENTMEMORY_SEARCH_DURING_REBUILD"] === "allow" || !isKeywordRebuildInProgress()
+}
+
 let pendingVectorBackfill = 0
 export type VectorBackfillState = "idle" | "running" | "paused" | "waiting-for-opt-in"
 let vectorBackfillState: VectorBackfillState = "idle"
@@ -1102,6 +1112,9 @@ export function registerSearchFunction(sdk: IIIClient, kv: StateKV): void {
         }
         tokenBudget = data.token_budget
       }
+
+      // Before the cold-start rebuild below: a query that arrives while the boot-time rebuild runs must not start a second one
+      if (!keywordIndexSearchable()) throw new Error(`mem::search: ${KEYWORD_INDEX_REBUILDING_MESSAGE}`)
 
       if (idx.size === 0) {
         // Share one rebuild across concurrent cold-start queries so they
