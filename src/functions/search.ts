@@ -1208,6 +1208,7 @@ export function registerSearchFunction(sdk: IIIClient, kv: StateKV): void {
               layer: r.layer,
             }))
           } catch (err) {
+            if (!keywordIndexSearchable()) throw err  // a rebuild began meanwhile: not a reason to answer from the partial index
             hybridRequest.candidateCount = undefined
             logger.warn("hybrid ranking failed", {
               error: err instanceof Error ? err.message : String(err),
@@ -1217,6 +1218,7 @@ export function registerSearchFunction(sdk: IIIClient, kv: StateKV): void {
             results = idx.search(query, fetchLimit, targetLayer)
           }
         } else {
+          if (!keywordIndexSearchable()) throw new Error(`mem::search: ${KEYWORD_INDEX_REBUILDING_MESSAGE}`)
           results = idx.search(query, fetchLimit, targetLayer)
         }
 

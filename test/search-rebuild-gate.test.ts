@@ -48,6 +48,8 @@ function makeSdk() {
   };
 }
 
+import { setHybridRanker } from "../src/functions/search.js";
+
 describe("search while the keyword index is rebuilt", () => {
   afterEach(async () => {
     delete process.env["AGENTMEMORY_SEARCH_DURING_REBUILD"];
@@ -67,6 +69,20 @@ describe("search while the keyword index is rebuilt", () => {
     markKeywordRebuildPending();
     process.env["AGENTMEMORY_SEARCH_DURING_REBUILD"] = "allow";
     expect(keywordIndexSearchable()).toBe(true);
+  });
+
+  it("does not fall back to the partial index when the rebuild begins while a search is running", async () => {
+    const sdk = makeSdk();
+    registerSearchFunction(sdk as never, makeKV() as never);
+    setHybridRanker(async () => {
+      markKeywordRebuildPending(); // a rebuild starts after the first check
+      throw new Error(`search: ${KEYWORD_INDEX_REBUILDING_MESSAGE}`);
+    });
+    try {
+      await expect(sdk.trigger("mem::search", { query: "anything" })).rejects.toThrow(KEYWORD_INDEX_REBUILDING_MESSAGE);
+    } finally {
+      setHybridRanker(null);
+    }
   });
 
   it("makes mem::search say so instead of answering from a partial index, and does not start a second rebuild", async () => {
