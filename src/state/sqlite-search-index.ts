@@ -106,7 +106,7 @@ export class SqliteSearchIndex implements KeywordIndex {
       decTerm: p("UPDATE terms SET df = df - 1 WHERE id = ?"),
       dropTerm: p("DELETE FROM terms WHERE id = ? AND df <= 0"),
       docTerms: p("SELECT term_ids FROM doc_terms WHERE doc = ?"),
-      setDocTerms: p("INSERT INTO doc_terms (doc, term_ids) VALUES (?, ?)"),
+      setDocTerms: p("INSERT INTO doc_terms (doc, term_ids) VALUES (?, COALESCE(?, X''))"), // node 22 binds an empty Uint8Array as NULL
       delDocTerms: p("DELETE FROM doc_terms WHERE doc = ?"),
       rows: p("SELECT doc, tf FROM postings WHERE term_id = ?"),
       prefix: p("SELECT id, df FROM terms WHERE term > ? AND term < ? ORDER BY term"),

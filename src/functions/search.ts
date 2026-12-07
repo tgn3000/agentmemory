@@ -79,6 +79,16 @@ export function isKeywordRebuildInProgress(): boolean {
   return keywordRebuildPending || keywordRebuildsRunning > 0
 }
 
+export const KEYWORD_INDEX_REBUILDING_MESSAGE = "the keyword index is being rebuilt, so results would be incomplete; try again in a few minutes"
+
+/**
+ * False while the keyword index is being (re)built: it holds only the documents loaded so far, so a search would silently
+ * return the wrong ones. AGENTMEMORY_SEARCH_DURING_REBUILD=allow answers from the partial index, as before.
+ */
+export function keywordIndexSearchable(): boolean {
+  return process.env["AGENTMEMORY_SEARCH_DURING_REBUILD"] === "allow" || !isKeywordRebuildInProgress()
+}
+
 let pendingVectorBackfill = 0
 export type VectorBackfillState = "idle" | "running" | "paused" | "waiting-for-opt-in"
 let vectorBackfillState: VectorBackfillState = "idle"
@@ -1103,10 +1113,14 @@ export function registerSearchFunction(sdk: IIIClient, kv: StateKV): void {
         tokenBudget = data.token_budget
       }
 
-      if (idx.size === 0) {
+      // Before the cold-start rebuild below: a query that arrives while the boot-time rebuild runs must not start a second one.
+      // One that a cold-start query itself began (rebuildPromise) is waited for, as below.
+      if (!rebuildPromise && !keywordIndexSearchable()) throw new Error(`mem::search: ${KEYWORD_INDEX_REBUILDING_MESSAGE}`)
+
+      if (idx.size === 0 || rebuildPromise) {
         // Share one rebuild across concurrent cold-start queries so they
         // don't each walk the whole corpus and saturate the pool.
-        if (!rebuildPromise) {
+        if (!rebuildPromise && !isKeywordRebuildInProgress()) {  // not beside the boot-time rebuild, which this one would clear
           rebuildPromise = rebuildKeywordIndex(kv)
             .then((result) => {
               logger.info('Search index rebuilt', { entries: result.documents })
@@ -1195,6 +1209,7 @@ export function registerSearchFunction(sdk: IIIClient, kv: StateKV): void {
               layer: r.layer,
             }))
           } catch (err) {
+            if (!keywordIndexSearchable()) throw err  // a rebuild began meanwhile: not a reason to answer from the partial index
             hybridRequest.candidateCount = undefined
             logger.warn("hybrid ranking failed", {
               error: err instanceof Error ? err.message : String(err),
@@ -1204,6 +1219,7 @@ export function registerSearchFunction(sdk: IIIClient, kv: StateKV): void {
             results = idx.search(query, fetchLimit, targetLayer)
           }
         } else {
+          if (!keywordIndexSearchable()) throw new Error(`mem::search: ${KEYWORD_INDEX_REBUILDING_MESSAGE}`)
           results = idx.search(query, fetchLimit, targetLayer)
         }
 
