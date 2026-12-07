@@ -3,6 +3,9 @@ import { join } from "node:path";
 
 export const DEFAULT_ENGINE_TIMEOUT_MS = 120_000;
 export const DEFAULT_WORKER_TIMEOUT_MS = 300_000;
+// The worker is ready only once the keyword index is rebuilt at start; with the SQLite index that takes 5 to 10 minutes at
+// 700,000 documents (more while it is searched), which the 5 minute limit does not cover.
+export const SQLITE_KEYWORD_INDEX_WORKER_TIMEOUT_MS = 1_200_000;
 export const MAX_STARTUP_TIMEOUT_MS = 3_600_000;
 
 export function startupTimeouts(env: NodeJS.ProcessEnv = process.env): {
@@ -25,7 +28,7 @@ export function startupTimeouts(env: NodeJS.ProcessEnv = process.env): {
   }
   return {
     engineMs: parse("AGENTMEMORY_ENGINE_READY_TIMEOUT_MS", DEFAULT_ENGINE_TIMEOUT_MS),
-    workerMs: parse("AGENTMEMORY_READY_TIMEOUT_MS", DEFAULT_WORKER_TIMEOUT_MS),
+    workerMs: parse("AGENTMEMORY_READY_TIMEOUT_MS", env.AGENTMEMORY_KEYWORD_INDEX === "sqlite" ? SQLITE_KEYWORD_INDEX_WORKER_TIMEOUT_MS : DEFAULT_WORKER_TIMEOUT_MS),
     engineManagesWorker: ownership === undefined ? undefined : ownership === "true",
   };
 }
