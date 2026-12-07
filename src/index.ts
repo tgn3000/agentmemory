@@ -463,9 +463,11 @@ async function main() {
     graphWeight,
   );
 
-  const hybridRanker = (query: string, limit: number, targetLayer?: SearchLayer, authorizeGraph?: Parameters<HybridSearch["search"]>[3], request?: Parameters<HybridSearch["search"]>[4]) => {
+  const hybridRanker = async (query: string, limit: number, targetLayer?: SearchLayer, authorizeGraph?: Parameters<HybridSearch["search"]>[3], request?: Parameters<HybridSearch["search"]>[4]) => {
     if (!keywordIndexSearchable()) throw new Error(`search: ${KEYWORD_INDEX_REBUILDING_MESSAGE}`);
-    return hybridSearch.search(query, limit, targetLayer, authorizeGraph, request);
+    const results = await hybridSearch.search(query, limit, targetLayer, authorizeGraph, request);
+    if (!keywordIndexSearchable()) throw new Error(`search: ${KEYWORD_INDEX_REBUILDING_MESSAGE}`); // a rebuild began while it ran: what it read is partial
+    return results;
   };
   registerSmartSearchFunction(sdk, kv, hybridRanker);
   setHybridRanker(hybridRanker);

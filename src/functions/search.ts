@@ -1120,7 +1120,7 @@ export function registerSearchFunction(sdk: IIIClient, kv: StateKV): void {
       if (idx.size === 0 || rebuildPromise) {
         // Share one rebuild across concurrent cold-start queries so they
         // don't each walk the whole corpus and saturate the pool.
-        if (!rebuildPromise) {
+        if (!rebuildPromise && !isKeywordRebuildInProgress()) {  // not beside the boot-time rebuild, which this one would clear
           rebuildPromise = rebuildKeywordIndex(kv)
             .then((result) => {
               logger.info('Search index rebuilt', { entries: result.documents })

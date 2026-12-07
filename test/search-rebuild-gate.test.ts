@@ -84,6 +84,16 @@ describe("search while the keyword index is rebuilt", () => {
     await expect(Promise.all([first, second])).resolves.toHaveLength(2);
   });
 
+  it("with the old behaviour asked for, answers from the partial index and still starts no second rebuild beside the boot one", async () => {
+    const kv = makeKV();
+    const sdk = makeSdk();
+    registerSearchFunction(sdk as never, kv as never);
+    markKeywordRebuildPending();
+    process.env["AGENTMEMORY_SEARCH_DURING_REBUILD"] = "allow";
+    await expect(sdk.trigger("mem::search", { query: "anything" })).resolves.toBeDefined();
+    expect(kv.listed).toEqual([]);
+  });
+
   it("does not fall back to the partial index when the rebuild begins while a search is running", async () => {
     const sdk = makeSdk();
     registerSearchFunction(sdk as never, makeKV() as never);
