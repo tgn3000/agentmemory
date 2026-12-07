@@ -1117,7 +1117,7 @@ export function registerSearchFunction(sdk: IIIClient, kv: StateKV): void {
       // One that a cold-start query itself began (rebuildPromise) is waited for, as below.
       if (!rebuildPromise && !keywordIndexSearchable()) throw new Error(`mem::search: ${KEYWORD_INDEX_REBUILDING_MESSAGE}`)
 
-      if (idx.size === 0) {
+      if (idx.size === 0 || rebuildPromise) {
         // Share one rebuild across concurrent cold-start queries so they
         // don't each walk the whole corpus and saturate the pool.
         if (!rebuildPromise) {
