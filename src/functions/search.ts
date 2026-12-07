@@ -1113,8 +1113,9 @@ export function registerSearchFunction(sdk: IIIClient, kv: StateKV): void {
         tokenBudget = data.token_budget
       }
 
-      // Before the cold-start rebuild below: a query that arrives while the boot-time rebuild runs must not start a second one
-      if (!keywordIndexSearchable()) throw new Error(`mem::search: ${KEYWORD_INDEX_REBUILDING_MESSAGE}`)
+      // Before the cold-start rebuild below: a query that arrives while the boot-time rebuild runs must not start a second one.
+      // One that a cold-start query itself began (rebuildPromise) is waited for, as below.
+      if (!rebuildPromise && !keywordIndexSearchable()) throw new Error(`mem::search: ${KEYWORD_INDEX_REBUILDING_MESSAGE}`)
 
       if (idx.size === 0) {
         // Share one rebuild across concurrent cold-start queries so they

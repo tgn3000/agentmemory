@@ -71,6 +71,19 @@ describe("search while the keyword index is rebuilt", () => {
     expect(keywordIndexSearchable()).toBe(true);
   });
 
+  it("lets concurrent cold-start queries share the rebuild the first of them began", async () => {
+    let release!: () => void;
+    const hold = new Promise<void>((r) => (release = r));
+    const kv = { ...makeKV(), list: async (scope: string) => { kv.listed.push(scope); await hold; return []; } };
+    const sdk = makeSdk();
+    registerSearchFunction(sdk as never, kv as never);
+    const first = sdk.trigger("mem::search", { query: "alpha" });
+    const second = sdk.trigger("mem::search", { query: "beta" });
+    await new Promise((r) => setTimeout(r, 20));
+    release();
+    await expect(Promise.all([first, second])).resolves.toHaveLength(2);
+  });
+
   it("does not fall back to the partial index when the rebuild begins while a search is running", async () => {
     const sdk = makeSdk();
     registerSearchFunction(sdk as never, makeKV() as never);
