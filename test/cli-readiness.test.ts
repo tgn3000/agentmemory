@@ -47,6 +47,12 @@ describe("startup configuration", () => {
     expect(startupTimeouts({})).toEqual({ engineMs: 120_000, workerMs: 300_000, engineManagesWorker: undefined });
   });
 
+  it("gives the worker 20 minutes with the SQLite keyword index, unless told otherwise", () => {
+    expect(startupTimeouts({ AGENTMEMORY_KEYWORD_INDEX: "sqlite" }).workerMs).toBe(1_200_000);
+    expect(startupTimeouts({ AGENTMEMORY_KEYWORD_INDEX: "sqlite", AGENTMEMORY_READY_TIMEOUT_MS: "90000" }).workerMs).toBe(90_000);
+    expect(startupTimeouts({ AGENTMEMORY_KEYWORD_INDEX: "memory" }).workerMs).toBe(300_000);
+  });
+
   it("reads runtime values on each call, including both boundaries", () => {
     const env = { AGENTMEMORY_ENGINE_READY_TIMEOUT_MS: "1", AGENTMEMORY_READY_TIMEOUT_MS: "3600000" };
     expect(startupTimeouts(env)).toMatchObject({ engineMs: 1, workerMs: 3_600_000 });
