@@ -40,8 +40,14 @@ function obs(r: () => number, id: string): CompressedObservation {
     concepts: [pick(1)],
     files: r() < 0.3 ? ["src/state/kv.ts"] : [],
     importance: 5,
+    agentId: [undefined, "agent-a", "agent-b"][Math.floor(r() * 3)],
   } as CompressedObservation;
 }
+
+const PROJECTS = [undefined, "proj-a", "proj-b"];
+const SCOPES: Array<[string | undefined, string | undefined]> = [
+  ["proj-a", undefined], [undefined, "agent-a"], ["proj-b", "agent-b"], ["no-such-project", undefined], [undefined, "no-such-agent"],
+];
 
 function same(a: SearchIndex, b: SqliteSearchIndex, queries: string[]) {
   const layers: SearchLayer[] = ["all", "observation", "memory"];
@@ -55,6 +61,17 @@ function same(a: SearchIndex, b: SqliteSearchIndex, queries: string[]) {
   expect(b.size).toBe(a.size);
   expect(b.observationCountsBySession()).toEqual(a.observationCountsBySession());
   expect(b.documentKindCounts()).toEqual(a.documentKindCounts());
+  for (const [project, agentId] of SCOPES) {
+    const inA = a.scopeFilter(project, agentId)!;
+    const inB = b.scopeFilter(project, agentId)!;
+    for (let i = 0; i < 400; i++) expect([i, inB(`obs_${i}`)]).toEqual([i, inA(`obs_${i}`)]);
+    expect(b.search("redis deploy fix", 20, "all", inB)).toEqual(a.search("redis deploy fix", 20, "all", inA));
+  }
+  expect(b.scopeFilter()).toBeUndefined();
+  for (const q of queries) {
+    expect([q, b.canSearchLiteralFallback(q)]).toEqual([q, a.canSearchLiteralFallback(q)]);
+    expect(b.searchLiteralFallback(q, 20, "all")).toEqual(a.searchLiteralFallback(q, 20, "all"));
+  }
   const hasVector = (id: string) => id.endsWith("3");
   expect(b.countMissingDocuments(hasVector)).toBe(a.countMissingDocuments(hasVector));
   expect(b.countMissingDocuments(hasVector, "2026-11-15T00:00:00Z", new Set(["obs_7"])))
@@ -73,7 +90,9 @@ const hasSqlite = (() => {
 describe.skipIf(!hasSqlite)("SqliteSearchIndex", () => {
   const queries = ["redis", "red", "auth", "authentication token", "db error", "检索 内存", "堆", "メモリ", "검색", "src/state", "deploy fix", "zzz", "c",
     "kv.ts", "./kv.ts", "state/kv.ts", "src\\state\\kv.ts", "kv.ts redis", "docker-compose.yml", "compose", "docker", "well-known", "メモリ-検索.md", "メモリ.md", "node.js", "v0.9.40",
-    "what did he say about the redis cache limit?", "how many tokens does the config have there?"];
+    "what did he say about the redis cache limit?", "how many tokens does the config have there?",
+    // more than three words: the keywords are picked out, and a single one falls back to the literal words
+    "how to fix the redis deploy", "what is the heap limit of node", "what is it in the redis", "where are they from the zzz"];
 
   it("scores and orders exactly like SearchIndex through adds, replacements and removes", () => {
     const r = rng(20261206);
@@ -88,8 +107,9 @@ describe.skipIf(!hasSqlite)("SqliteSearchIndex", () => {
       } else {
         const o = obs(r, id);
         const layer = LAYERS[Math.floor(r() * LAYERS.length)];
-        a.add(o, layer);
-        b.add(o, layer);
+        const project = PROJECTS[Math.floor(r() * PROJECTS.length)];
+        a.add(o, layer, project);
+        b.add(o, layer, project);
       }
       if (step % 250 === 249) same(a, b, queries);
     }

@@ -264,7 +264,8 @@ describe.each([
     const hits = index.search("port", 21);
     expect(hits.at(-1)?.obsId).toBe("other");
     expect(hits[0].score).toBeGreaterThan(hits[20].score);
-    expect(SearchIndex.deserialize(index.serialize()).search("port", 21)).toEqual(hits);
+    // the SQLite index is not serialized: the engine rebuilds it at every start
+    if (index instanceof SearchIndex) expect(SearchIndex.deserialize(index.serialize()).search("port", 21)).toEqual(hits);
   });
 
   it.skipIf(name !== "SearchIndex")("does not enumerate the vocabulary again after a single edit", () => {
@@ -403,7 +404,7 @@ describe.each([
       expect(index.search("unique_")).toEqual([]);
     });
 
-    it.skipIf(name !== "SearchIndex")("keeps scoring consistent after add/remove/add cycles", () => {
+    it("keeps scoring consistent after add/remove/add cycles", () => {
       // totalDocLength bookkeeping desync would skew BM25 normalization
       // (docLen / avgDocLen). Round-trip add → remove → re-add and
       // confirm size + retrievability hold.
