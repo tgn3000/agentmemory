@@ -126,6 +126,7 @@ export class SqliteSearchIndex implements KeywordIndex {
       prefix: p("SELECT id, df FROM terms WHERE term > ? AND term < ? ORDER BY term"),
       paths: p("SELECT id, term FROM terms WHERE name = ? ORDER BY id"), // ids grow, so this is the order the paths came in
     };
+    this.st.rows.setReturnArrays?.(true); // node 22.16 and later: a third of the time of objects
   }
 
   private transaction(fn: () => void): void {
@@ -388,60 +389,87 @@ export class SqliteSearchIndex implements KeywordIndex {
       }
     }
     const idf = (df: number) => Math.log((N - df + 0.5) / (df + 0.5) + 1);
-    const scores = new Map<number, number>();
+    // Per document, in arrays of their own: a common word is in hundreds of thousands, and a Map takes most of the time.
+    const scores = new Float64Array(this.nextDoc);
+    const isScored = new Uint8Array(this.nextDoc);
+    const scored: number[] = []; // in the order of their first match, which decides between equal scores
     const scoreMatch = (doc: number, tf: number, termWeight: number, literalFile = false): void => {
-      if (!matchesSearchLayer(this.idOf[doc]!, this.sessions[this.session[doc]], targetLayer, LAYERS[this.layer[doc]])) return;
+      if (targetLayer !== "all" && !matchesSearchLayer(this.idOf[doc]!, this.sessions[this.session[doc]], targetLayer, LAYERS[this.layer[doc]])) return;
       const normalized = (tf * (this.k1 + 1)) / (tf + this.k1 * (1 - this.b + this.b * (this.length[doc] / avgDocLen)));
       const relevance = literalFile ? this.k1 + 1 + normalized : normalized; // as SearchIndex: a literal file name beats any completion
-      scores.set(doc, (scores.get(doc) ?? 0) + termWeight * relevance);
+      if (!isScored[doc]) {
+        isScored[doc] = 1;
+        scored.push(doc);
+      }
+      scores[doc] += termWeight * relevance;
     };
+    const EXACT = 1;
+    const BASENAME = 2;
+    const PARTIAL = 4;
+    const matched = new Uint8Array(this.nextDoc); // how the term at hand matches a document
+    const frequency = new Int32Array(this.nextDoc); // of its best completion
     for (const { term, weight } of queryTerms) {
       const isFile = FILE_TERM.test(term);
       const bareFile = queryTerms.length === 1 && isFile && !term.includes("/");
-      const exact = new Set<number>();
+      const exact: number[] = [];
+      const partial: number[] = [];
+      const complete = (id: number, skip: number, mark: number): void => {
+        for (const [doc, tf] of this.postings(id)) {
+          if (matched[doc] & skip) continue;
+          if (!(matched[doc] & PARTIAL)) partial.push(doc);
+          matched[doc] |= PARTIAL | mark;
+          if (tf > frequency[doc]) frequency[doc] = tf;
+        }
+      };
       const hit = this.st.term.get(term) as { id: number; df: number } | undefined;
       if (hit) {
         const termWeight = idf(hit.df) * weight;
-        for (const { doc, tf } of this.st.rows.iterate(hit.id) as Iterable<{ doc: number; tf: number }>) {
-          exact.add(doc);
+        for (const [doc, tf] of this.postings(hit.id)) {
+          matched[doc] = EXACT;
+          exact.push(doc);
           scoreMatch(doc, tf, termWeight, bareFile);
         }
       }
-      const partialFrequencies = new Map<number, number>();
-      const basenameHits = new Set<number>();
       if (isFile) {
         const suffix = "/" + term;
         for (const path of this.st.paths.iterate(fileName(term)) as Iterable<{ id: number; term: string }>) {
-          if (!path.term.endsWith(suffix)) continue;
-          for (const { doc, tf } of this.st.rows.iterate(path.id) as Iterable<{ doc: number; tf: number }>) {
-            if (exact.has(doc)) continue;
-            if (bareFile) basenameHits.add(doc);
-            partialFrequencies.set(doc, Math.max(partialFrequencies.get(doc) ?? 0, tf));
-          }
+          if (path.term.endsWith(suffix)) complete(path.id, EXACT, bareFile ? BASENAME : 0);
         }
       }
       if (!isFile || !term.includes("/")) {
-        for (const p of this.st.prefix.iterate(term, term + TOP) as Iterable<{ id: number; df: number }>) { // streamed: a short prefix spans many terms
-          for (const { doc, tf } of this.st.rows.iterate(p.id) as Iterable<{ doc: number; tf: number }>) {
-            if (exact.has(doc) || basenameHits.has(doc)) continue;
-            partialFrequencies.set(doc, Math.max(partialFrequencies.get(doc) ?? 0, tf));
-          }
-        }
+        for (const p of this.st.prefix.iterate(term, term + TOP) as Iterable<{ id: number; df: number }>) complete(p.id, EXACT | BASENAME, 0); // streamed: a short prefix spans many terms
       }
       // Count each document once, even if several paths or completions match.
-      if (!partialFrequencies.size) continue;
-      const partialWeight = idf((hit?.df ?? 0) + partialFrequencies.size) * 0.5 * weight;
-      for (const [doc, tf] of partialFrequencies) scoreMatch(doc, tf, partialWeight, basenameHits.has(doc));
-    }
-    if (accepts) {
-      for (const doc of scores.keys()) {
-        if (!accepts(this.idOf[doc]!)) scores.delete(doc);
+      const partialWeight = idf((hit?.df ?? 0) + partial.length) * 0.5 * weight;
+      for (const doc of partial) {
+        scoreMatch(doc, frequency[doc], partialWeight, (matched[doc] & BASENAME) !== 0);
+        matched[doc] = frequency[doc] = 0;
       }
+      for (const doc of exact) matched[doc] = 0;
     }
-    return Array.from(scores.entries())
-      .map(([doc, score]) => ({ obsId: this.idOf[doc]!, sessionId: this.sessions[this.session[doc]], score }))
-      .sort((a, b) => b.score - a.score)
-      .slice(0, limit);
+    const best: number[] = []; // places in `scored`, the best first
+    for (let at = 0; at < scored.length && limit > 0; at++) {
+      const score = scores[scored[at]];
+      if (best.length === limit && score <= scores[scored[best[limit - 1]]]) continue;
+      if (accepts && !accepts(this.idOf[scored[at]]!)) continue;
+      let low = 0;
+      for (let high = best.length; low < high; ) {
+        const middle = (low + high) >> 1;
+        if (scores[scored[best[middle]]] >= score) low = middle + 1;
+        else high = middle;
+      }
+      best.splice(low, 0, at);
+      if (best.length > limit) best.pop();
+    }
+    return best.map((at) => {
+      const doc = scored[at];
+      return { obsId: this.idOf[doc]!, sessionId: this.sessions[this.session[doc]], score: scores[doc] };
+    });
+  }
+
+  private postings(term: number): Array<[doc: number, tf: number]> {
+    const rows = this.st.rows.all(term) as unknown[];
+    return (Array.isArray(rows[0]) ? rows : (rows as Array<{ doc: number; tf: number }>).map(({ doc, tf }) => [doc, tf])) as Array<[number, number]>;
   }
 
   get size(): number {
