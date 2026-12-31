@@ -370,7 +370,7 @@ export class SqliteSearchIndex implements KeywordIndex {
     targetLayer: SearchLayer,
     accepts?: (obsId: string) => boolean,
   ): Array<{ obsId: string; sessionId: string; score: number }> {
-    if (rawTerms.length === 0) return [];
+    if (rawTerms.length === 0 || limit <= 0) return [];
     const N = this.docOf.size;
     if (N === 0) return [];
     const avgDocLen = this.totalDocLength / N;
@@ -447,24 +447,22 @@ export class SqliteSearchIndex implements KeywordIndex {
       }
       for (const doc of exact) matched[doc] = 0;
     }
-    const best: number[] = []; // places in `scored`, the best first
-    for (let at = 0; at < scored.length && limit > 0; at++) {
-      const score = scores[scored[at]];
-      if (best.length === limit && score <= scores[scored[best[limit - 1]]]) continue;
-      if (accepts && !accepts(this.idOf[scored[at]]!)) continue;
-      let low = 0;
-      for (let high = best.length; low < high; ) {
-        const middle = (low + high) >> 1;
-        if (scores[scored[best[middle]]] >= score) low = middle + 1;
-        else high = middle;
-      }
-      best.splice(low, 0, at);
-      if (best.length > limit) best.pop();
+    // The sort is stable, so of equal scores the first match stays first.
+    const byScore = (a: number, b: number) => scores[b] - scores[a];
+    const best: number[] = [];
+    let floor = -Infinity; // of the best `limit` so far
+    for (const doc of scored) {
+      if (scores[doc] <= floor || (accepts && !accepts(this.idOf[doc]!))) continue;
+      best.push(doc);
+      if (best.length < 2 * limit) continue;
+      best.sort(byScore);
+      best.length = limit;
+      floor = scores[best[limit - 1]];
     }
-    return best.map((at) => {
-      const doc = scored[at];
-      return { obsId: this.idOf[doc]!, sessionId: this.sessions[this.session[doc]], score: scores[doc] };
-    });
+    return best
+      .sort(byScore)
+      .slice(0, limit)
+      .map((doc) => ({ obsId: this.idOf[doc]!, sessionId: this.sessions[this.session[doc]], score: scores[doc] }));
   }
 
   private postings(term: number): Array<[doc: number, tf: number]> {
