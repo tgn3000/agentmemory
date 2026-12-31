@@ -37,6 +37,7 @@ function magnitude(a: Float32Array): number {
   return Math.sqrt(dotProduct(a, a));
 }
 
+// An embedding does not change once it is stored: search uses the magnitude it had then. To change one, add it again.
 export type VectorEntry = { embedding: Float32Array; sessionId: string };
 
 export type VectorChangeListener = (obsId: string | null, entry: VectorEntry | null) => void;
