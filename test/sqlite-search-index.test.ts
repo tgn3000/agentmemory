@@ -131,7 +131,7 @@ describe.skipIf(!hasSqlite)("SqliteSearchIndex", () => {
       b.add(o);
     }
     const check = () => {
-      for (const q of queries) for (const limit of [0, 1, 7, 16, 44, 200]) expect(b.search(q, limit)).toEqual(a.search(q, limit));
+      for (const q of queries) for (const limit of [NaN, 0, 1, 1.5, 7, 16, 44, 200]) expect(b.search(q, limit)).toEqual(a.search(q, limit));
     };
     check();
     const { rows } = (b as unknown as { st: { rows: { setReturnArrays?: (on: boolean) => void } } }).st;

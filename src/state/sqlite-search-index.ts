@@ -370,7 +370,8 @@ export class SqliteSearchIndex implements KeywordIndex {
     targetLayer: SearchLayer,
     accepts?: (obsId: string) => boolean,
   ): Array<{ obsId: string; sessionId: string; score: number }> {
-    if (rawTerms.length === 0 || limit <= 0) return [];
+    limit = Math.trunc(limit);
+    if (rawTerms.length === 0 || !(limit > 0)) return [];
     const N = this.docOf.size;
     if (N === 0) return [];
     const avgDocLen = this.totalDocLength / N;
