@@ -41,6 +41,56 @@ describe("VectorIndex", () => {
     expect(results[2].score).toBeCloseTo(0.0, 5);
   });
 
+  it("scores as the plain cosine does, whatever the length, magnitude or way in", () => {
+    const cosine = (a: Float32Array, b: Float32Array) => {
+      let [dot, aa, bb] = [0, 0, 0];
+      for (let i = 0; i < a.length; i++) {
+        dot += a[i] * b[i];
+        aa += a[i] * a[i];
+        bb += b[i] * b[i];
+      }
+      return dot / (Math.sqrt(aa) * Math.sqrt(bb));
+    };
+    for (const dimensions of [1, 3, 4, 7, 1024]) {
+      const vector = (n: number) => Float32Array.from({ length: dimensions }, (_, i) => Math.sin(n * 7.3 + i * 1.7) * (n + 1));
+      const query = vector(50);
+      const added = new VectorIndex();
+      const loaded = new VectorIndex();
+      for (let n = 0; n < 20; n++) {
+        added.add(`obs_${n}`, "ses_1", vector(n));
+        loaded.loadPersisted(`obs_${n}`, "ses_1", vector(n));
+      }
+      added.add("obs_0", "ses_1", vector(33)); // a vector that is replaced
+      loaded.loadPersisted("obs_0", "ses_1", vector(33));
+      const restored = new VectorIndex();
+      restored.restoreFrom(added);
+      const expected = Array.from({ length: 20 }, (_, n) => ({ obsId: `obs_${n}`, score: cosine(query, vector(n || 33)) }))
+        .sort((a, b) => b.score - a.score);
+      for (const each of [added, loaded, restored, VectorIndex.deserialize(added.serialize())]) {
+        const results = each.search(query, 20);
+        if (dimensions > 1) expect(results.map((r) => r.obsId)).toEqual(expected.map((e) => e.obsId));
+        results.forEach((r, i) => expect(r.score).toBeCloseTo(expected[i].score, 12));
+      }
+    }
+  });
+
+  it("scores 0 for a vector of zeros or of another length", () => {
+    index.add("obs_zero", "ses_1", new Float32Array(3));
+    index.add("obs_long", "ses_1", new Float32Array([1, 0, 0, 0]));
+    expect(index.search(new Float32Array([1, 0, 0])).map((r) => r.score)).toEqual([0, 0]);
+    expect(index.search(new Float32Array(3)).map((r) => r.score)).toEqual([0, 0]);
+  });
+
+  it("asks for a layer only when one is wanted", () => {
+    index.add("obs_1", "ses_1", new Float32Array([1, 0]));
+    let asked = 0;
+    const layerOf = () => (asked++, "memory" as const);
+    expect(index.search(new Float32Array([1, 0]), 5, "all", layerOf)).toHaveLength(1);
+    expect(asked).toBe(0);
+    expect(index.search(new Float32Array([1, 0]), 5, "memory", layerOf)).toHaveLength(1);
+    expect(index.search(new Float32Array([1, 0]), 5, "observation", layerOf)).toHaveLength(0);
+  });
+
   it("respects the limit parameter", () => {
     for (let i = 0; i < 10; i++) {
       index.add(`obs_${i}`, "ses_1", new Float32Array([i * 0.1, 0.5, 0.5]));
