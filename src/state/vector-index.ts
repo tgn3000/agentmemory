@@ -16,18 +16,25 @@ export function base64ToFloat32(b64: string): Float32Array {
   );
 }
 
-function cosineSimilarity(a: Float32Array, b: Float32Array): number {
-  if (a.length !== b.length) return 0;
-  let dot = 0;
-  let normA = 0;
-  let normB = 0;
-  for (let i = 0; i < a.length; i++) {
-    dot += a[i] * b[i];
-    normA += a[i] * a[i];
-    normB += b[i] * b[i];
+function dotProduct(a: Float32Array, b: Float32Array): number {
+  // Four sums let the CPU overlap the additions: half the time of one.
+  let s0 = 0;
+  let s1 = 0;
+  let s2 = 0;
+  let s3 = 0;
+  const whole = a.length & ~3;
+  for (let i = 0; i < whole; i += 4) {
+    s0 += a[i] * b[i];
+    s1 += a[i + 1] * b[i + 1];
+    s2 += a[i + 2] * b[i + 2];
+    s3 += a[i + 3] * b[i + 3];
   }
-  const denom = Math.sqrt(normA) * Math.sqrt(normB);
-  return denom === 0 ? 0 : dot / denom;
+  for (let i = whole; i < a.length; i++) s0 += a[i] * b[i];
+  return s0 + s1 + s2 + s3;
+}
+
+function magnitude(a: Float32Array): number {
+  return Math.sqrt(dotProduct(a, a));
 }
 
 export type VectorEntry = { embedding: Float32Array; sessionId: string };
@@ -36,7 +43,7 @@ export type VectorChangeListener = (obsId: string | null, entry: VectorEntry | n
 
 export class VectorIndex {
   captureVectors?: CaptureVectors;
-  private vectors: Map<string, VectorEntry> = new Map();
+  private vectors: Map<string, VectorEntry & { magnitude: number }> = new Map();
   private changes: Map<string, boolean> = new Map();
   private listener: VectorChangeListener | null = null;
 
@@ -47,7 +54,7 @@ export class VectorIndex {
   add(obsId: string, sessionId: string, embedding: Float32Array): void {
     if (this.captureVectors && this.vectors.has(obsId)) this.captureVectors.remove(obsId);
     const entry = { embedding, sessionId };
-    this.vectors.set(obsId, entry);
+    this.vectors.set(obsId, { ...entry, magnitude: magnitude(embedding) });
     this.changes.set(obsId, true);
     this.listener?.(obsId, entry);
   }
@@ -73,7 +80,7 @@ export class VectorIndex {
   }
 
   loadPersisted(obsId: string, sessionId: string, embedding: Float32Array): void {
-    this.vectors.set(obsId, { embedding, sessionId });
+    this.vectors.set(obsId, { embedding, sessionId, magnitude: magnitude(embedding) });
   }
 
   get pendingChanges(): number {
@@ -113,11 +120,14 @@ export class VectorIndex {
       score: number;
     }> = [];
     let minScore = -Infinity;
+    const queryMagnitude = magnitude(query);
 
     for (const [obsId, entry] of this.vectors) {
       if (accepts && !accepts(obsId)) continue;
-      if (!matchesSearchLayer(obsId, entry.sessionId, targetLayer, resolveLayer?.(obsId, entry.sessionId))) continue;
-      const score = cosineSimilarity(query, entry.embedding);
+      if (targetLayer !== "all" && !matchesSearchLayer(obsId, entry.sessionId, targetLayer, resolveLayer?.(obsId, entry.sessionId))) continue;
+      const magnitudes = queryMagnitude * entry.magnitude;
+      const score =
+        magnitudes === 0 || query.length !== entry.embedding.length ? 0 : dotProduct(query, entry.embedding) / magnitudes;
       if (results.length < limit) {
         results.push({ obsId, sessionId: entry.sessionId, score });
         if (results.length === limit) {
@@ -177,10 +187,7 @@ export class VectorIndex {
     >;
     this.vectors = new Map();
     for (const [obsId, entry] of src) {
-      this.vectors.set(obsId, {
-        embedding: new Float32Array(entry.embedding),
-        sessionId: entry.sessionId,
-      });
+      this.loadPersisted(obsId, entry.sessionId, new Float32Array(entry.embedding));
     }
     this.changes = new Map(other.changes);
   }
@@ -218,10 +225,7 @@ export class VectorIndex {
           typeof entry?.sessionId !== "string"
         )
           continue;
-        idx.vectors.set(obsId, {
-          embedding: base64ToFloat32(entry.embedding),
-          sessionId: entry.sessionId,
-        });
+        idx.loadPersisted(obsId, entry.sessionId, base64ToFloat32(entry.embedding));
       } catch {
         continue;
       }
