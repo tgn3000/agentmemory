@@ -120,6 +120,25 @@ describe.skipIf(!hasSqlite)("SqliteSearchIndex", () => {
     }
   });
 
+  it("keeps SearchIndex's order between equal scores, whatever the limit and the form of the rows", () => {
+    const r = rng(3);
+    const twins = Array.from({ length: 6 }, () => obs(r, ""));
+    const a = new SearchIndex();
+    const b = new SqliteSearchIndex(":memory:");
+    for (let i = 0; i < 90; i++) {
+      const o = { ...twins[i % twins.length], id: `obs_${(i * 37) % 90}` };
+      a.add(o);
+      b.add(o);
+    }
+    const check = () => {
+      for (const q of queries) for (const limit of [NaN, 0, 1, 1.5, 7, 16, 44, 200]) expect(b.search(q, limit)).toEqual(a.search(q, limit));
+    };
+    check();
+    const { rows } = (b as unknown as { st: { rows: { setReturnArrays?: (on: boolean) => void } } }).st;
+    rows.setReturnArrays?.(false); // as before node 22.16
+    check();
+  });
+
   it("takes a document with no terms like SearchIndex does", () => {
     const a = new SearchIndex();
     const b = new SqliteSearchIndex(":memory:");
